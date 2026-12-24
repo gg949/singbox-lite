@@ -702,7 +702,11 @@ _install_xray() {
 
 _create_xray_systemd_service() {
     local mem_limit_mb
+    local xray_log="/var/log/xray.log"
     mem_limit_mb=$(_xray_get_mem_limit) || return 1
+    mkdir -p "$(dirname "$xray_log")" 2>/dev/null || true
+    touch "$xray_log" 2>/dev/null || true
+    chmod 600 "$xray_log" 2>/dev/null || true
     cat > /etc/systemd/system/xray.service <<EOF
 [Unit]
 Description=Xray Service
@@ -715,6 +719,8 @@ ExecStart=${XRAY_BIN} run -c ${XRAY_CONFIG}
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
+StandardOutput=append:${xray_log}
+StandardError=append:${xray_log}
 
 [Install]
 WantedBy=multi-user.target
@@ -725,7 +731,11 @@ EOF
 
 _create_xray_openrc_service() {
     local mem_limit_mb
+    local xray_log="/var/log/xray.log"
     mem_limit_mb=$(_xray_get_mem_limit) || return 1
+    mkdir -p "$(dirname "$xray_log")" 2>/dev/null || true
+    touch "$xray_log" 2>/dev/null || true
+    chmod 600 "$xray_log" 2>/dev/null || true
     cat > /etc/init.d/xray <<EOF
 #!/sbin/openrc-run
 description="Xray Service"
@@ -735,6 +745,8 @@ command_args="run -c ${XRAY_CONFIG}"
 pidfile="${XRAY_PID_FILE}"
 command_background=true
 supervisor=supervise-daemon
+output_log="${xray_log}"
+error_log="${xray_log}"
 
 start_pre() {
     checkpath --directory --mode 0700 "${XRAY_RUN_DIR}"
@@ -1074,13 +1086,18 @@ _run_xray_transaction() {
 }
 
 _view_xray_log() {
-    if [ "$INIT_SYSTEM" == "systemd" ]; then
+    local xray_log="/var/log/xray.log"
+    # systemd/OpenRC 应用日志已重定向到专用文件；journal/messages 仅保留少量启停记录。
+    if [ -f "$xray_log" ] || touch "$xray_log" 2>/dev/null; then
+        _info "按 Ctrl+C 退出日志查看 (日志文件: ${xray_log})。"
+        tail -n 50 -f "$xray_log"
+    elif [ "$INIT_SYSTEM" == "systemd" ]; then
         journalctl -u xray -n 50 --no-pager -f
     elif [ "$INIT_SYSTEM" == "openrc" ]; then
         _warn "OpenRC 环境下请查看 /var/log/messages"
         tail -f /var/log/messages 2>/dev/null | grep -i xray
     else
-        tail -n 50 -f /var/log/xray.log 2>/dev/null
+        _warn "Xray 日志文件 ${xray_log} 不存在。"
     fi
 }
 
@@ -1751,8 +1768,16 @@ _add_vless_h2_tls() {
     
     _xray_atomic_modify_json "$XRAY_CONFIG" ".inbounds += [$inbound]" || return 1
     
-    # Clash YAML - mihomo 不支持 XHTTP，跳过写入
-    _warn "mihomo/Clash 不支持 XHTTP 传输层，此节点仅支持 V2rayN/Xray 客户端"
+    # Clash YAML - Mihomo 支持 VLESS + XHTTP + TLS；字段与主脚本 Biao-Box 的同类型节点对齐。
+    # 本节点始终使用自签证书，因此 skip-cert-verify 为 true；显式写 stream-one，
+    # 避免 Mihomo 在非 Reality 的 auto 模式下退回 packet-up。
+    local proxy_json
+    proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --argjson p "$port" --arg u "$uuid" \
+        --arg sn "$sni" --arg pa "$path" \
+        '{name:$n, type:"vless", server:$s, port:$p, uuid:$u, tls:true, network:"xhttp",
+          servername:$sn, alpn:["h2"], "client-fingerprint":"chrome", "skip-cert-verify":true,
+          "xhttp-opts":{"path":$pa, "mode":"stream-one", "host":$sn}}') || return 1
+    _xray_add_node_to_yaml "$proxy_json" || return 1
     
     local cert_pcs=$(_cert_sha256_hex "$cert_path")
     local insecure_param="&insecure=1"

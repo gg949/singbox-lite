@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="37"
+export SCRIPT_VERSION="39"
 export DEFAULT_SNI="www.analog.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -1009,10 +1009,10 @@ _time_diagnostics() {
     else
         _warn "无可用 NTP 应答，不能确认时间准确或 SS2022 可用。HTTPS Date 只能辅助诊断，不能直接补偿核心。"
     fi
-    if [ "${INIT_SYSTEM:-}" = systemd ]; then
-        logs=$(journalctl -u sing-box --since '2 hours ago' -n 1000 --no-pager 2>/dev/null | grep -E 'ntp:|bad timestamp' | tail -n 8)
-    elif [ -r "${LOG_FILE:-/var/log/sing-box.log}" ]; then
+    if [ -r "${LOG_FILE:-/var/log/sing-box.log}" ]; then
         logs=$(tail -n 1000 "${LOG_FILE:-/var/log/sing-box.log}" | grep -E 'ntp:|bad timestamp' | tail -n 8)
+    elif [ "${INIT_SYSTEM:-}" = systemd ]; then
+        logs=$(journalctl -u sing-box --since '2 hours ago' -n 1000 --no-pager 2>/dev/null | grep -E 'ntp:|bad timestamp' | tail -n 8)
     fi
     if [ -n "$logs" ]; then
         _info "近期核心日志（历史成功不代表当前仍准确）："
@@ -2355,7 +2355,7 @@ _start_argo_tunnel() {
         
         # 强制锁定 protocol http2 (h2)，防止 QUIC (UDP) 被阻断导致连接失败
         # 增加 --no-autoupdate 防止在精简系统上因自更新导致的意外进程挂起
-        nohup "${CLOUDFLARED_BIN}" tunnel --protocol http2 --no-autoupdate run --token "$token" > "${log_file}" 2>&1 &
+        nohup "${CLOUDFLARED_BIN}" tunnel --protocol http2 --no-autoupdate run --token "$token" >> "${log_file}" 2>&1 &
             
         local cf_pid=$!
         printf '%s\n' "$cf_pid" > "${pid_file}"
@@ -3135,23 +3135,12 @@ _argo_keepalive() {
     exec 7>"${RUNTIME_DIR}/argo-keepalive.lock" || return 1
     flock -n 7 || { exec 7>&-; return 0; }
 
-    # --- 性能优化: 日志轮转 (10MB) ---
-    local max_size=$((10 * 1024 * 1024))
-    local log_size
-    for log in "$LOG_FILE" "$ARGO_LOG_FILE"; do
-        log_size=0
-        [ -f "$log" ] && log_size=$(wc -c < "$log" 2>/dev/null || echo 0)
-        if [[ "$log_size" =~ ^[0-9]+$ ]] && [ "$log_size" -ge "$max_size" ]; then
-            local log_tmp
-            log_tmp=$(mktemp "${log}.tmp.XXXXXX") || continue
-            if tail -n 1000 "$log" > "$log_tmp"; then
-                chmod 600 "$log_tmp" 2>/dev/null || true
-                mv -f "$log_tmp" "$log"
-            else
-                rm -f "$log_tmp"
-            fi
-        fi
-    done
+    # --- 性能优化: 日志按大小回收 (10MB，保留末尾 1000 行) ---
+    local log
+    while IFS= read -r log; do
+        [ -f "$log" ] || continue
+        _trim_log_file_by_size "$log" || true
+    done < <(_script_log_glob_list)
 
     # 如果元数据文件不存在或为空，不需要守护
     if [ ! -f "$ARGO_METADATA_FILE" ] || [ "$(jq 'length' "$ARGO_METADATA_FILE" 2>/dev/null)" -eq 0 ]; then
@@ -3595,7 +3584,10 @@ _argo_menu() {
 
 _create_systemd_service() {
     local mem_limit_mb=$(_get_mem_limit)
-    
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    touch "$LOG_FILE" 2>/dev/null || true
+    chmod 600 "$LOG_FILE" 2>/dev/null || true
+
     cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=sing-box service
@@ -3608,6 +3600,8 @@ ExecStart=${SINGBOX_BIN} run -c ${CONFIG_FILE} -c ${SINGBOX_DIR}/relay.json
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=infinity
+StandardOutput=append:${LOG_FILE}
+StandardError=append:${LOG_FILE}
 
 [Install]
 WantedBy=multi-user.target
@@ -3696,29 +3690,73 @@ _ensure_service_files() {
     return 0
 }
 
-# 每 48 小时清空一次本脚本产生的运行日志，避免小磁盘被持续写满。
+# 脚本自身产生的专用日志文件（不含整份 syslog/journal/messages）。
+_script_log_glob_list() {
+    printf '%s\n' \
+        "${LOG_FILE:-/var/log/sing-box.log}" \
+        "${ARGO_LOG_FILE:-/var/log/singbox_argo.log}" \
+        /var/log/xray.log \
+        "${SINGBOX_DIR:-/usr/local/etc/sing-box}/relay_operations.log" \
+        /var/log/singbox_argo_*.log \
+        /tmp/singbox_argo_*.log
+}
+
+# 单文件超过阈值时保留末尾若干行，避免突发流量在 48 小时清空前写满磁盘。
+# 必须原地截断并写回，不能用 mv 替换路径：运行中的 sing-box / Xray / cloudflared 已经打开
+# 该文件时，替换 inode 会让它们继续写已删除的旧文件，路径上的新文件不再收到日志。
+# systemd 的 append:、direct/nohup 的 >>、OpenRC 的 output_log、cloudflared 的 --logfile
+# 都以 O_APPEND 打开，原地截断后会继续写到新的文件末尾。
+# 旧版本用 > 启动且仍在运行的固定 Argo 隧道没有 O_APPEND：截断后它的写入位置仍停在旧偏移，
+# 下一次写入会留下稀疏空洞，文件大小看起来又变大（空洞不占磁盘）。这类隧道重启一次后
+# 会按新的 >> 方式打开日志。
+_trim_log_file_by_size() {
+    local log="$1"
+    local max_size="${2:-$((10 * 1024 * 1024))}"
+    local keep_lines="${3:-1000}"
+    local log_size=0 kept=""
+
+    [ -f "$log" ] || return 0
+    log_size=$(wc -c < "$log" 2>/dev/null || echo 0)
+    [[ "$log_size" =~ ^[0-9]+$ ]] || return 0
+    [ "$log_size" -lt "$max_size" ] && return 0
+
+    kept=$(tail -n "$keep_lines" "$log" 2>/dev/null) || return 1
+
+    # 原地清空，inode 不变；再用 >> 写回保留的末尾内容。
+    : > "$log" || return 1
+    if [ -n "$kept" ]; then
+        printf '%s\n' "$kept" >> "$log" || return 1
+    fi
+    return 0
+}
+
+# 每小时 cron：按大小回收；满 48 小时再整文件清空。不清理整份 syslog/journal/messages。
 _cleanup_runtime_logs() {
     local state_file="${SINGBOX_DIR}/.last_log_cleanup"
-    local now last
+    local now last log
     now=$(date +%s 2>/dev/null) || return 1
-    last=$(cat "$state_file" 2>/dev/null)
 
-    # 首次启用时立即清理一次，先释放可能已经被占满的磁盘空间。
+    while IFS= read -r log; do
+        [ -f "$log" ] || continue
+        _trim_log_file_by_size "$log" || true
+    done < <(_script_log_glob_list)
+
+    last=$(cat "$state_file" 2>/dev/null)
+    # 首次启用时立即清空一次，先释放可能已经被占满的磁盘空间。
     if ! [[ "$last" =~ ^[0-9]+$ ]]; then
         last=0
     fi
     [ $((now - last)) -lt 172800 ] && return 0
 
-    local log
-    for log in "$LOG_FILE" "$ARGO_LOG_FILE" /var/log/xray.log /var/log/singbox_argo_*.log; do
+    while IFS= read -r log; do
         [ -f "$log" ] && : > "$log"
-    done
+    done < <(_script_log_glob_list)
     printf '%s\n' "$now" > "$state_file"
 }
 
 _setup_log_cleanup() {
     command -v crontab >/dev/null 2>&1 || {
-        _warning "未找到 crontab，无法启用每 2 天自动清理日志。"
+        _warning "未找到 crontab，无法启用每小时按大小、每 2 天清空的自动清理。"
         return 1
     }
 
@@ -3726,11 +3764,15 @@ _setup_log_cleanup() {
     local job="17 * * * * bash ${SELF_SCRIPT_PATH} cleanup-logs >/dev/null 2>&1 ${tag}"
     local current
     current=$(crontab -l 2>/dev/null || true)
+    # 无任务则安装；已有任务但脚本路径变化时同步更新，避免升级后仍指向旧路径。
     if ! printf '%s\n' "$current" | grep -Fq "$tag"; then
         { printf '%s\n' "$current"; printf '%s\n' "$job"; } | sed '/^$/d' | crontab - || return 1
+    elif ! printf '%s\n' "$current" | grep -Fq "$job"; then
+        { printf '%s\n' "$current" | grep -Fv "$tag"; printf '%s\n' "$job"; } | sed '/^$/d' | crontab - || return 1
     fi
     _cleanup_runtime_logs
 }
+
 
 _remove_log_cleanup() {
     local tag="# sing-box-log-cleanup"
@@ -3744,18 +3786,18 @@ _remove_log_cleanup() {
 # 注意: _manage_service 已在上方定义，此处不再重复定义
 
 _view_log() {
-    if [ "$INIT_SYSTEM" == "systemd" ]; then
-        _info "按 Ctrl+C 退出日志查看。"
-        journalctl -u sing-box -f --no-pager
-    else # 适用于 openrc 和 direct 模式
-        if [ ! -f "$LOG_FILE" ]; then
-            _warning "日志文件 ${LOG_FILE} 不存在。"
-            return
-        fi
+    # systemd 下应用日志已重定向到专用文件；journal 仅保留单元启停等少量记录。
+    if [ -f "$LOG_FILE" ] || touch "$LOG_FILE" 2>/dev/null; then
         _info "按 Ctrl+C 退出日志查看 (日志文件: ${LOG_FILE})。"
         tail -f "$LOG_FILE"
+    elif [ "$INIT_SYSTEM" == "systemd" ]; then
+        _info "按 Ctrl+C 退出日志查看。"
+        journalctl -u sing-box -f --no-pager
+    else
+        _warning "日志文件 ${LOG_FILE} 不存在。"
     fi
 }
+
 
 _remove_scheduled_restart_components() {
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -3887,6 +3929,9 @@ _initialize_config_files() {
         # 初始化包含完整 dns 配置和路由策略的基础文件，以支持中转第三方域名节点
         cat > "$CONFIG_FILE" << 'EOF'
 {
+  "log": {
+    "level": "warn"
+  },
   "ntp": {
     "enabled": true,
     "server": "time.apple.com",
@@ -4139,6 +4184,156 @@ _check_and_fix_dns() {
     return 1
 }
 
+
+
+# 热修复：上游在 log.level 为空时默认 LevelTrace，journal/syslog 会迅速占满磁盘。
+# 仅当合并后仍无有效级别且未 disabled 时，向主配置补 "log.level=warn"；
+# 保留已有级别、disabled=true 及其他自定义 log 字段；不改写 relay.json。
+# 先生成候选并与真实 relay.json 组合校验，通过后再原子替换；失败保留原文件。
+_check_and_fix_log_level() {
+    _with_state_lock _check_and_fix_log_level_locked
+}
+_check_and_fix_log_level_locked() {
+    if [ ! -s "$CONFIG_FILE" ]; then
+        return 1
+    fi
+    if [ ! -x "$SINGBOX_BIN" ]; then
+        return 1
+    fi
+    _ensure_relay_config || return 1
+
+    local main_type relay_type
+    if ! main_type=$(jq -r '
+        if has("log") | not then "missing"
+        elif .log == null then "null"
+        else (.log | type) end
+    ' "$CONFIG_FILE" 2>/dev/null); then
+        _error "主配置 JSON 无效，已跳过日志级别迁移并保留原文件: $CONFIG_FILE"
+        return 1
+    fi
+    case "$main_type" in
+        missing|null|object) ;;
+        *)
+            _error "主配置 log 字段类型异常（${main_type}），已跳过迁移并保留原文件。"
+            return 1
+            ;;
+    esac
+
+    if [ -s "$RELAY_CONFIG_FILE" ]; then
+        if ! relay_type=$(jq -r '
+            if has("log") | not then "missing"
+            elif .log == null then "null"
+            else (.log | type) end
+        ' "$RELAY_CONFIG_FILE" 2>/dev/null); then
+            _error "中转配置 JSON 无效，已跳过日志级别迁移并保留原文件: $RELAY_CONFIG_FILE"
+            return 1
+        fi
+        case "$relay_type" in
+            missing|null|object) ;;
+            *)
+                _error "中转配置 log 字段类型异常（${relay_type}），已跳过迁移并保留原文件。"
+                return 1
+                ;;
+        esac
+    else
+        relay_type="missing"
+    fi
+
+    local main_disabled main_level relay_disabled relay_level
+    main_disabled=$(jq -r 'if (.log | type) == "object" and ((.log.disabled // false) == true) then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null) || return 1
+    main_level=$(jq -r '
+        if (.log | type) != "object" then ""
+        elif (.log | has("level") | not) then ""
+        elif (.log.level | type) != "string" then "__invalid__"
+        else (.log.level // "")
+        end
+    ' "$CONFIG_FILE" 2>/dev/null) || return 1
+
+    if [ -s "$RELAY_CONFIG_FILE" ]; then
+        relay_disabled=$(jq -r 'if (.log | type) == "object" and ((.log.disabled // false) == true) then "true" else "false" end' "$RELAY_CONFIG_FILE" 2>/dev/null) || return 1
+        relay_level=$(jq -r '
+            if (.log | type) != "object" then ""
+            elif (.log | has("level") | not) then ""
+            elif (.log.level | type) != "string" then "__invalid__"
+            else (.log.level // "")
+            end
+        ' "$RELAY_CONFIG_FILE" 2>/dev/null) || return 1
+    else
+        relay_disabled="false"
+        relay_level=""
+    fi
+
+    if [ "$main_level" = "__invalid__" ] || [ "$relay_level" = "__invalid__" ]; then
+        _error "log.level 类型异常，已跳过迁移并保留原文件。"
+        return 1
+    fi
+
+    # 主配置或中转已有有效级别 / disabled=true 时保留（合并后已有有效日志策略）。
+    if [ "$main_disabled" = "true" ] || [ -n "$main_level" ]; then
+        return 1
+    fi
+    if [ "$relay_disabled" = "true" ] || [ -n "$relay_level" ]; then
+        return 1
+    fi
+
+    _warn "检测到 sing-box 配置缺少有效 log.level（上游默认 TRACE），正在补全为 warn..."
+
+    local candidate backup_file check_result mode owner group
+    candidate=$(mktemp "${CONFIG_FILE}.logfix.candidate.XXXXXX") || return 1
+    backup_file=$(mktemp "${CONFIG_FILE}.logfix.backup.XXXXXX") || { rm -f "$candidate"; return 1; }
+
+    # 只补 level，保留用户已有的 output/timestamp/disabled 等字段。
+    if ! jq '
+        .log = ((.log // {}) | . + {"level": "warn"})
+    ' "$CONFIG_FILE" > "$candidate"; then
+        _error "生成日志级别候选配置失败，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+    if ! jq empty "$candidate" >/dev/null 2>&1; then
+        _error "候选配置 JSON 无效，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    mode=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo 600)
+    owner=$(stat -c '%u' "$CONFIG_FILE" 2>/dev/null || echo "")
+    group=$(stat -c '%g' "$CONFIG_FILE" 2>/dev/null || echo "")
+    chmod "$mode" "$candidate" 2>/dev/null || chmod 600 "$candidate" 2>/dev/null || true
+    if [ -n "$owner" ] && [ -n "$group" ]; then
+        chown "$owner:$group" "$candidate" 2>/dev/null || true
+    fi
+
+    if ! check_result=$(_check_combined_config_files "$SINGBOX_BIN" "$candidate" "$RELAY_CONFIG_FILE" 2>&1); then
+        _error "日志级别候选配置未通过 config.json + relay.json 组合校验，已保留原文件："
+        echo "$check_result"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    if ! cp -p "$CONFIG_FILE" "$backup_file"; then
+        _error "无法创建日志级别迁移备份，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    if ! mv -f "$candidate" "$CONFIG_FILE"; then
+        _error "替换主配置失败，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    if ! check_result=$(_check_combined_config_files "$SINGBOX_BIN" "$CONFIG_FILE" "$RELAY_CONFIG_FILE" 2>&1); then
+        _error "替换后组合校验失败，正在回滚："
+        echo "$check_result"
+        mv -f "$backup_file" "$CONFIG_FILE" || _error "回滚主配置失败，备份在: $backup_file"
+        return 1
+    fi
+
+    rm -f "$backup_file"
+    _success "已将主配置 log.level 补全为 warn（保留其他 log 字段）。"
+    return 0
+}
 _generate_self_signed_cert() {
     local domain="$1"
     local cert_path="$2"
@@ -8457,6 +8652,8 @@ _do_update_singbox() {
     _init_relay_config
     _ensure_relay_config || { _rollback_singbox_binary; return 1; }
     _secure_state_permissions
+    # 升级/切换核心时也会走到这里：为存量缺 level 的配置补 warn，再做组合校验。
+    _check_and_fix_log_level || true
 
     local check_result
     if ! check_result=$(_check_combined_config_files "$SINGBOX_BIN" "$CONFIG_FILE" "$RELAY_CONFIG_FILE" 2>&1); then
@@ -8647,29 +8844,77 @@ _do_update_xray() {
     _success "Xray-core v${version} 已校验、替换并成功启动。"
 }
 
-# 从主脚本创建 Xray 服务文件 (内联实现)
-_create_xray_service_from_main() {
+# 写入 Xray systemd 单元（应用日志进专用文件，避免 journal/syslog 无限增长）。
+_write_xray_systemd_unit() {
     local xray_bin="/usr/local/bin/xray"
     local xray_dir="/usr/local/etc/xray"
-    if [ "$INIT_SYSTEM" == "systemd" ]; then
-        if [ ! -f "/etc/systemd/system/xray.service" ]; then
-            cat > /etc/systemd/system/xray.service << EOF
+    local xray_log="/var/log/xray.log"
+    local mem_limit_mb
+    mem_limit_mb=$(_get_mem_limit)
+    mkdir -p "$(dirname "$xray_log")" 2>/dev/null || true
+    touch "$xray_log" 2>/dev/null || true
+    chmod 600 "$xray_log" 2>/dev/null || true
+    cat > /etc/systemd/system/xray.service << EOF
 [Unit]
 Description=Xray Service
 After=network.target
 
 [Service]
 Type=simple
+Environment="GOMEMLIMIT=${mem_limit_mb}MiB"
 ExecStart=${xray_bin} run -c ${xray_dir}/config.json
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
+StandardOutput=append:${xray_log}
+StandardError=append:${xray_log}
 
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+_write_xray_openrc_unit() {
+    local openrc_service="/etc/init.d/xray"
+    local xray_log="/var/log/xray.log"
+    local openrc_tmp
+    mkdir -p "$(dirname "$xray_log")" 2>/dev/null || true
+    touch "$xray_log" 2>/dev/null || true
+    chmod 600 "$xray_log" 2>/dev/null || true
+    openrc_tmp=$(mktemp /etc/init.d/.xray.XXXXXX) || return 1
+    cat > "$openrc_tmp" << EOF
+#!/sbin/openrc-run
+name="xray"
+description="Xray Service"
+command="/usr/local/bin/xray"
+command_args="run -c /usr/local/etc/xray/config.json"
+command_background=true
+supervisor=supervise-daemon
+pidfile="/run/singboxlite/xray.pid"
+output_log="${xray_log}"
+error_log="${xray_log}"
+
+start_pre() {
+    checkpath -d -m 0700 /run/singboxlite
+}
+EOF
+    chmod 755 "$openrc_tmp" && mv -f "$openrc_tmp" "$openrc_service" || { rm -f "$openrc_tmp"; return 1; }
+}
+
+# 从主脚本创建/修复 Xray 服务文件 (内联实现)
+_create_xray_service_from_main() {
+    local xray_log="/var/log/xray.log"
+    if [ "$INIT_SYSTEM" == "systemd" ]; then
+        local need=false
+        if [ ! -f "/etc/systemd/system/xray.service" ]; then
+            need=true
+        elif ! grep -Fq "StandardOutput=append:${xray_log}" /etc/systemd/system/xray.service; then
+            need=true
+        fi
+        if [ "$need" = true ]; then
+            _write_xray_systemd_unit || return 1
             systemctl daemon-reload
-            systemctl enable xray
+            systemctl enable xray 2>/dev/null || true
         fi
     elif [ "$INIT_SYSTEM" == "openrc" ]; then
         local openrc_service="/etc/init.d/xray"
@@ -8679,29 +8924,51 @@ EOF
         elif grep -Fqx 'pidfile="/run/xray.pid"' "$openrc_service" 2>/dev/null; then
             # 仅迁移本项目旧模板，避免覆盖用户自定义的其他 OpenRC 服务。
             rewrite_openrc="true"
+        elif ! grep -Fq "output_log=\"${xray_log}\"" "$openrc_service" 2>/dev/null; then
+            rewrite_openrc="true"
         fi
         if [ "$rewrite_openrc" = "true" ]; then
-            local openrc_tmp
-            openrc_tmp=$(mktemp /etc/init.d/.xray.XXXXXX) || return 1
-            cat > "$openrc_tmp" << 'EOF'
-#!/sbin/openrc-run
-name="xray"
-description="Xray Service"
-command="/usr/local/bin/xray"
-command_args="run -c /usr/local/etc/xray/config.json"
-command_background=true
-pidfile="/run/singboxlite/xray.pid"
-
-start_pre() {
-    checkpath -d -m 0700 /run/singboxlite
-}
-EOF
-            chmod 755 "$openrc_tmp" && mv -f "$openrc_tmp" "$openrc_service" || { rm -f "$openrc_tmp"; return 1; }
-            rc-update add xray default 2>/dev/null
+            _write_xray_openrc_unit || return 1
+            rc-update add xray default 2>/dev/null || true
         fi
         mkdir -p "$XRAY_RUNTIME_DIR" && chmod 700 "$XRAY_RUNTIME_DIR" 2>/dev/null || true
+    elif [ "$INIT_SYSTEM" == "direct" ]; then
+        mkdir -p "$XRAY_RUNTIME_DIR" && chmod 700 "$XRAY_RUNTIME_DIR" 2>/dev/null || true
+        touch "$xray_log" 2>/dev/null || true
+        chmod 600 "$xray_log" 2>/dev/null || true
     fi
 }
+
+# 存量机器：若 Xray 服务仍把 stdout 打进 journal/syslog，改为专用日志文件。
+_migrate_xray_log_redirection() {
+    [ -x /usr/local/bin/xray ] || return 0
+    local xray_log="/var/log/xray.log"
+
+    if [ "$INIT_SYSTEM" == "systemd" ] && [ -f /etc/systemd/system/xray.service ]; then
+        if ! grep -Fq "StandardOutput=append:${xray_log}" /etc/systemd/system/xray.service; then
+            _warn "检测到 Xray 服务仍输出到 journal，正在改为写入 ${xray_log}..."
+            _write_xray_systemd_unit || return 1
+            systemctl daemon-reload
+            if systemctl is-active xray >/dev/null 2>&1; then
+                systemctl restart xray 8>&- 9>&- 219>&- || true
+            fi
+            _success "Xray 服务日志输出已改为 ${xray_log}。"
+        fi
+    elif [ "$INIT_SYSTEM" == "openrc" ] && [ -f /etc/init.d/xray ]; then
+        if ! grep -Fq "output_log=\"${xray_log}\"" /etc/init.d/xray; then
+            _warn "检测到 Xray OpenRC 服务未写入专用日志，正在改为 ${xray_log}..."
+            _write_xray_openrc_unit || return 1
+            if rc-service xray status >/dev/null 2>&1; then
+                rc-service xray restart 8>&- 9>&- 219>&- || true
+            fi
+            _success "Xray 服务日志输出已改为 ${xray_log}。"
+        fi
+    elif [ "$INIT_SYSTEM" == "direct" ]; then
+        touch "$xray_log" 2>/dev/null || true
+        chmod 600 "$xray_log" 2>/dev/null || true
+    fi
+}
+
 
 # --- 进阶功能 (子脚本) ---
 _advanced_features() {
@@ -9722,6 +9989,11 @@ main() {
             config_updated=true
         fi
 
+        # 3.4 [热修复] 补全缺失的 sing-box log.level（默认 warn，避免 TRACE 占满磁盘）
+        if _check_and_fix_log_level; then
+            config_updated=true
+        fi
+
         # 兼容旧版默认配置：缺少初始化记录时补做一次 NTP 探测。
         local ntp_before ntp_after
         ntp_before=$(jq -cS '.ntp // null' "$CONFIG_FILE")
@@ -9752,6 +10024,14 @@ main() {
                 _warn "检测到旧版 OpenRC PID 路径，正在迁移到 ${PID_FILE}..."
                 need_update=true
             fi
+            if [ "$INIT_SYSTEM" == "systemd" ] && ! grep -Fq "StandardOutput=append:${LOG_FILE}" "$SERVICE_FILE"; then
+                _warn "检测到 sing-box 服务仍输出到 journal，正在改为写入 ${LOG_FILE}..."
+                need_update=true
+            fi
+            if [ "$INIT_SYSTEM" == "openrc" ] && ! grep -Fq "output_log=\"${LOG_FILE}\"" "$SERVICE_FILE"; then
+                _warn "检测到 sing-box OpenRC 服务缺少专用日志输出，正在修复..."
+                need_update=true
+            fi
             if [ "$need_update" = true ]; then
                 if [ "$INIT_SYSTEM" == "systemd" ]; then
                      _create_systemd_service
@@ -9773,6 +10053,7 @@ main() {
             touch "$LOG_FILE"
         fi
         _setup_log_cleanup
+        _migrate_xray_log_redirection || _warn "Xray 日志重定向修复失败；可稍后重试或检查 /etc 下的 xray 服务文件。"
         _secure_state_permissions
         # 已有 Argo 节点升级脚本后也要补齐开机守护，避免只在新建或手动重启时修复。
         if [ -s "$ARGO_METADATA_FILE" ] \
